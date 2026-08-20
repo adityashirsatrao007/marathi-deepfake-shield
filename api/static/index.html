@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Marathi Deepfake Shield</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Marathi Deepfake Shield</h1>
+    <p class="sub">Real-time AI-voice (deepfake) protection for Marathi phone calls</p>
+    <div class="status" id="health"><span class="dot"></span> checking server…</div>
+  </header>
+
+  <section class="grid">
+    <div class="card" id="fileCard">
+      <h2>File scoring</h2>
+      <input type="file" id="fileInput" accept="audio/*,.wav,.mp3,.ogg,.flac">
+      <button id="scoreBtn" disabled>Score file</button>
+      <audio id="player" controls style="display:none"></audio>
+      <div id="fileResult" class="result"></div>
+      <div class="corpus">
+        <div class="corpus-hd">or pick a sample from the corpus:</div>
+        <select id="corpusSel"><option value="">— choose clip —</option></select>
+      </div>
+    </div>
+
+    <div class="card" id="micCard">
+      <h2>Live microphone</h2>
+      <p class="hint">Real-time 3s-window scoring over WebSocket</p>
+      <button id="micBtn">Start mic</button>
+      <div id="micCounter" class="counter">—</div>
+      <div id="micResult" class="result"></div>
+      <div id="micChart" class="chart"></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Verdict history</h2>
+    <table id="history">
+      <thead><tr><th>#</th><th>Source</th><th>Verdict</th><th>Score</th><th>When</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </section>
+
+  <footer>SentinelX · final-year major project · XLS-R-300M + logistic probe</footer>
+</div>
+<script src="/static/app.js"></script>
+</body>
+</html>

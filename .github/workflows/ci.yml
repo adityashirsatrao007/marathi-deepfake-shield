@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: API tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install CPU torch + deps
+        run: |
+          pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.2" "torchaudio>=2.3"
+          pip install -r requirements.txt
+
+      - name: Cache HuggingFace models
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-${{ runner.os }}-${{ hashFiles('src/scorer.py') }}
+
+      - name: Run tests (model tests are skipped on CI — no weights; security/API logic always runs)
+        run: pytest tests/ -v
+
+  audit:
+    name: Dependency security audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install audit tool
+        run: pip install pip-audit
+      - name: Audit runtime requirements
+        run: pip-audit -r requirements.txt
+
+  docker:
+    name: Docker build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t marathi-deepfake-shield -f deploy/Dockerfile .
+      - name: Smoke test
+        run: |
+          docker run -d --name mds -p 8000:8000 -e HF_HUB_DISABLE_XET=1 marathi-deepfake-shield
+          # container downloads the encoder on cold start; give it time, then check health
+          for i in $(seq 1 40); do
+            code=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:8000/health || true)
+            if [ "$code" = "200" ]; then echo "HEALTH_OK"; break; fi
+            sleep 15
+          done
+          curl -sf http://localhost:8000/health && echo
+      - name: Cleanup
+        run: docker rm -f mds || true

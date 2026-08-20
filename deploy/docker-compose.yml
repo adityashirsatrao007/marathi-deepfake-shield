@@ -1,0 +1,19 @@
+services:
+  api:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      - DEVICE=${DEVICE:-cpu}      # set DEVICE=gpu on CUDA runners
+      - MDS_TOKEN=${MDS_TOKEN:-}   # optional bearer token for /score
+    volumes:
+      - ../models:/app/models       # trained probe (not baked into the image)
+      - ../data/corpus:/app/data/corpus:ro   # real/fake audio for /files + /audio
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3

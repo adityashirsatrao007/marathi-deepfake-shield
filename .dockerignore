@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+.git/
+data/corpus/
+models/
+notebooks/
+tests/
+demo/
+*.png
+.agent-progress.md
+REPORT.md
+README.md
+# keep the tiny sample clips so the container can train a fallback probe
+!data/eval/sample/
