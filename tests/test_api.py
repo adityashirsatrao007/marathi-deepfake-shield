@@ -44,6 +44,12 @@ def client():
 REAL_GOOD = "data/corpus/real_cv/real_fleurs_003.wav"
 FAKE_MMS = "data/corpus/fake_mms/fake_mms_003.wav"
 FAKE_HIN = "data/corpus/fake_hin2/fake_h2_003.wav"
+SAMPLE_REAL = "data/eval/sample/real/real_0.wav"
+SAMPLE_FAKE = "data/eval/sample/fake/fake_0.wav"
+
+
+def _pick(*paths):
+    return next((p for p in paths if Path(p).exists()), paths[0])
 
 
 def files():
@@ -157,9 +163,11 @@ def test_websocket_buffer_bounded():
     assert "buf = buf[-(window + TARGET_SR)" in (ROOT / "api" / "app.py").read_text()
 
 
+@requires_model
 def test_token_auth_gated(client):
     """With MDS_TOKEN set, unauthenticated /score must 401, authed must pass."""
-    data = files()[REAL_GOOD]
+    real_path = _pick(REAL_GOOD, SAMPLE_REAL)
+    data = Path(real_path).read_bytes()
     os.environ["MDS_TOKEN"] = "sekrit"
     try:
         r = client.post("/score", files={"file": ("r.wav", data, "audio/wav")})
