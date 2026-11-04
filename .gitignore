@@ -17,3 +17,10 @@ models/**
 *.pth
 *.safetensors
 .env
+
+# AI assistant config, not part of the project
+.agent-progress.md
+.claude/
+.clinerules
+.cursorrules
+.windsurfrules
