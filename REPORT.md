@@ -17,22 +17,24 @@ Date: 2026-08-20 · Device: NVIDIA GTX 1650 Ti (4GB, CUDA 13.2) · PyTorch 2.13.
 | real_fleurs2/test | FLEURS `mr_in` test.tar.gz | 120–300 | **hold-out** |
 | fake_mms + fake_mms2 | MMS-TTS `facebook/mms-tts-mar` | 60 | train |
 | fake_hin | MMS-TTS `facebook/mms-tts-hin` (cross-ling) | 30 | train |
-| fake_hin2 | MMS-TTS `facebook/mms-tts-hin` | 30 | **unseen engine+sents** |
+| fake_hin2 | MMS-TTS `facebook/mms-tts-hin` | 30 | **hold-out**: new clips and sentences, same engine as `fake_hin` |
 | sample | original Marathai.mp3 + fakes | 7 | debug only |
 
-## Honest results (no data leakage from training set at test time)
+## Results on held-out clips (none of these clips were used in training)
 
-### 1. Unseen real speakers — FLEURS test split (300 clips, 1418 chunks, never in train)
+### 1. Held-out real clips — FLEURS test split (300 clips, 1418 chunks, never in train)
 - Chunk-level FRR @ 0.50 = **0.99%**  (mean p = 0.123, max p = 0.792)
 - **File-level: 14/300 (4.7%) real clips flagged** at any chunk ≥ 0.5
 
-### 2. Unseen fake engine (Hindi TTS, never in train) — 30 clips, 57 chunks
+### 2. Held-out fake clips (Hindi MMS-TTS) — 30 clips, 57 chunks
+- The clips are new, but the engine is not: `fake_hin` in the training set comes from the same `facebook/mms-tts-hin` model. All fakes are MMS-TTS, so this does not show how well the detector handles other voice engines.
 - Detection @ 0.50 = **100%** (mean p = 0.841, miss = 0.0%)
 
-### 3. Combined unseen (test real + hin2 fakes) — chunk level
+### 3. Combined held-out set (test real + hin2 fakes) — chunk level
 - **ACC = 0.984, AUC = 0.999**
 
 ### 4. EER calibration
+- In this list, FAR is real speech wrongly flagged and FRR is fakes missed. Section 1 uses FRR for real speech wrongly flagged.
 - **EER threshold ≈ 0.55** (FAR 0.5% / FRR 0.0%)
   - t=0.50 → FAR 1.0%  FRR 0.0%
   - t=0.60 → FAR 0.2%  FRR 3.5%

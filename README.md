@@ -5,7 +5,12 @@ Detects AI-generated / voice-cloned audio in live calls and video-KYC flows.
 
 Final-year major project. Encoder: frozen `facebook/wav2vec2-xls-r-300m`
 (300M, multilingual) → mean-pooled 3s-chunk embeddings → balanced logistic
-probe. Eval results: see `REPORT.md`.
+probe.
+
+On held-out clips, 14 of 300 real recordings (4.7%) were wrongly flagged, and all
+57 chunks from 30 fake clips were caught. Those fakes come from the same
+text-to-speech model as some of the training fakes, so detection of other voice
+engines is untested. Details are in `REPORT.md`.
 
 ## What's in the repo
 
@@ -17,24 +22,33 @@ demo/       CLI streaming client (demonstrates the /stream websocket)
 deploy/     Dockerfile + docker-compose
 data/       corpus (real = FLEURS Marathi, fake = MMS-TTS Mar/Hin) — gitignored
 models/     probe.joblib (trained logistic probe) — gitignored
-REPORT.md   honest (hold-out) evaluation
+REPORT.md   evaluation on held-out clips
 ```
 
 ## Quick start
 
+Needs Python 3.12 and a one-time download of the encoder from Hugging Face.
+
 ```bash
-source /home/aditya/venv/bin/activate
-cd "/home/aditya/Documents/Default Project/marathi-deepfake-shield"
+git clone https://github.com/adityashirsatrao007/marathi-deepfake-shield.git
+cd marathi-deepfake-shield
+python -m venv .venv && source .venv/bin/activate
+pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.2" "torchaudio>=2.3"
+pip install -r requirements.txt
+python -m uvicorn api.app:app --port 8000
+```
 
-# 1) Demo pipeline on the sample (downloads the encoder on first run)
-python -m src.run_demo --out data/eval/sample --no-download
+**This starts a demo model, not the evaluated one.** The trained probe
+(`models/probe.joblib`) and the full corpus are not in the repository. Without
+them, the API trains a small probe at startup on the 7 clips in
+`data/eval/sample`. The results in `REPORT.md` come from the probe trained on the
+full corpus.
 
-# 2) Retrain the probe on the full corpus (real=FLEURS, fake=MMS)
-#    -> writes models/probe.joblib
-python scripts/rebuild_probe.py       # (see below)
+With Docker:
 
-# 3) Run the API + dashboard
-nohup python -m uvicorn api.app:app --host 0.0.0.0 --port 8000 &
+```bash
+docker build -t marathi-deepfake-shield -f deploy/Dockerfile .
+docker run -p 8000:8000 marathi-deepfake-shield
 ```
 
 ## The web dashboard (UI)
@@ -58,77 +72,42 @@ Open **http://localhost:8000** in a browser.
 | `/files` | GET | corpus samples for the UI dropdown |
 | `/audio/{path}` | GET | serves corpus audio (playback) |
 
-Thresholds: **BLOCK ≥ 0.7, FLAG ≥ 0.5** (calibrated; EER ≈ 0.55).
+Thresholds: **BLOCK ≥ 0.7, FLAG ≥ 0.5** (the equal-error threshold is about 0.55).
 
-## Test everything from the command line
+## Try it from the command line
+
+With the API running:
 
 ```bash
-source /home/aditya/venv/bin/activate
-cd "/home/aditya/Documents/Default Project/marathi-deepfake-shield"
-
-# health
 curl -s localhost:8000/health
+curl -s -F "file=@data/eval/sample/fake/fake_0.wav" localhost:8000/score
 
-# score a real human clip  (expect PASS)
-curl -s -F "file=@data/corpus/real_cv/real_fleurs_003.wav" localhost:8000/score
-
-# score a TTS fake clip    (expect FLAG or BLOCK)
-curl -s -F "file=@data/corpus/fake_mms/fake_mms_003.wav" localhost:8000/score
-curl -s -F "file=@data/corpus/fake_hin2/fake_h2_003.wav" localhost:8000/score
-
-# real-time streaming client (fake clip piped over the websocket)
-python -m demo.stream_client --file data/corpus/fake_mms/fake_mms_003.wav
-python -m demo.stream_client --file data/corpus/real_cv/real_fleurs_003.wav
+# stream a clip over the websocket
+python -m demo.stream_client --file data/eval/sample/fake/fake_0.wav
 ```
 
-Expected: real clips → `PASS`; MMS/Hindi fakes → `FLAG`/`BLOCK`.
-(Note: `real_0..real_3` sample clips are from `Marathai.mp3`, which the model
-scores ~0.75–0.86 — that file appears to be synthetic; use FLEURS clips as the
-genuine "real" reference.)
+The clips in `data/eval/sample/real` are not a reliable "real" reference. They
+come from `Marathai.mp3`, which the fully trained probe scores at 0.75 to 0.86,
+so that file may itself be synthetic. The evaluation uses FLEURS recordings instead.
 
 ## Rebuilding the probe from the corpus
 
+The corpus has to be collected first, and this repository has no download script
+for it. `REPORT.md` lists the sources: FLEURS `mr_in` for real speech, and
+MMS-TTS Marathi and Hindi for fakes. Put the WAV files in the `data/corpus/`
+folders named in `scripts/rebuild_probe.py`, then run:
+
 ```bash
-source /home/aditya/venv/bin/activate
-cd "/home/aditya/Documents/Default Project/marathi-deepfake-shield"
-
-python - <<'EOF'
-# embed + fit balanced logistic probe, save to models/probe.joblib
-from pathlib import Path
-import numpy as np, joblib
-from transformers import AutoFeatureExtractor
-from sklearn.linear_model import LogisticRegression
-from src.audio_utils import load_audio, split_chunks
-from src.scorer import FrozenEncoder
-from src.baseline import embed_all
-
-enc = FrozenEncoder("facebook/wav2vec2-xls-r-300m")
-fe  = AutoFeatureExtractor.from_pretrained("facebook/wav2vec2-xls-r-300m")
-ROOT = Path(".")
-
-def chunk_up(dirs, label):
-    out = []
-    for d in dirs:
-        for p in (ROOT/d).glob("*.wav"):
-            w,_ = load_audio(str(p))
-            for c in split_chunks(w):
-                if float(np.sqrt((c**2).mean())) < 1e-3: continue
-                out.append((c, label))
-    return out
-
-data = chunk_up(["data/corpus/real_cv","data/corpus/real_fleurs2/dev-part"], 0) \
-     + chunk_up(["data/corpus/fake_mms","data/corpus/fake_mms2","data/corpus/fake_hin"], 1)
-X = np.array([c[0] for c in data]); y = np.array([c[1] for c in data])
-E = embed_all(enc, fe, list(X), batch_size=8)
-clf = LogisticRegression(max_iter=2000, C=1.0, class_weight="balanced").fit(E, y)
-joblib.dump(clf, "models/probe.joblib")
-print("probe saved:", len(X), "chunks")
-EOF
+python scripts/rebuild_probe.py    # writes models/probe.joblib
 ```
+
+The script reads real speech from `data/corpus/real_cv` only. The probe in
+`REPORT.md` also used the 150 FLEURS dev clips, so add
+`data/corpus/real_fleurs2/dev-part` to `REAL_DIRS` to match it.
 
 ## Roadmap
 
-1. ✓ Baseline + honest hold-out eval (ACC 0.984, AUC 0.999 unseen) — done
+1. ✓ Baseline + evaluation on held-out clips (chunk-level ACC 0.984, AUC 0.999; same TTS family as training) — done
 2. ✓ First open Marathi corpus (FLEURS real + MMS-TTS fakes) — done
 3. ✓ API + dashboard + live mic + streaming — done
 4. Few-shot fine-tune of the head (AASIST-style) on the corpus
