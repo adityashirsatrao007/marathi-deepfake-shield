@@ -1,204 +1,198 @@
-"""Real-time spoof scoring service.
+"""Real-time deepfake scoring service.
 
-POST /score   multipart file upload  -> CallVerdict (per-chunk + aggregate)
-GET  /health                         -> {status, device, model}
+POST /score    multipart audio upload -> per-window scores and an overall verdict
+WS   /stream   raw 16-bit PCM frames  -> a running verdict about once a second
+GET  /health   device and model information
 
-Loads the corrected pipeline at startup:
-  frozen XLSR-300M encoder + a trained logistic probe head.
-The probe is persisted to `models/probe.joblib`; if absent, it is trained from
-the mini-corpus under data/eval/sample so the API works out of the box.
-
-(NOTE: the earlier DavidCombei checkpoint was discarded — it outputs a constant
-0.905 for every input, i.e. it is not a functional anti-spoof model.)
+The detector is loaded once at startup: frozen XLS-R encoder + models/probe.npz.
 """
 from __future__ import annotations
 
+import asyncio
+import io
 import os
+import secrets
+from collections.abc import Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import numpy as np
-import torch
+import soundfile as sf
 from fastapi import FastAPI, File, Request, UploadFile, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse, FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from joblib import load as jload
-from sklearn.linear_model import LogisticRegression
-from transformers import AutoFeatureExtractor
 
-from src.audio_utils import (
-    bytes_to_audio,
-    split_chunks,
-    CallVerdict,
-    ScoredChunk,
-    TARGET_SR,
-)
-from src.baseline import build_minicorpus, embed_all
-from src.scorer import FrozenEncoder, ENCODER_CKPT
+from src.audio_utils import CHUNK_SEC, SILENCE_RMS, TARGET_SR, load_audio, resample
+from src.detector import Detector
 
 ROOT = Path(__file__).resolve().parents[1]
-MONITOR = dict(model=ENCODER_CKPT, probe="logistic-regression")
+STATIC = ROOT / "api" / "static"
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+MAX_AUDIO_SEC = 15 * 60  # a small compressed file can decode to hours of audio
+STREAM_HOP_SEC = 1.0
+SAMPLE_DIRS = {
+    "real": ["data/eval/sample/real", "data/corpus/test/real_fleurs"],
+    "fake": ["data/eval/sample/fake", "data/corpus/test/fake_mms_mar", "data/corpus/test/fake_freevc"],
+}
 
-app = FastAPI(title="Marathi Deepfake Shield", version="0.2.0")
-app.mount("/static", StaticFiles(directory=str(ROOT / "api" / "static")), name="static")
 
-# Optional token auth: set MDS_TOKEN to require `Authorization: Bearer <token>`
-# on /score. No-op when unset, so local demo stays frictionless but a public
-# deploy can lock down. Read per-request so rotation/CI can change it live.
-def _authorized(r):
-    token = os.environ.get("MDS_TOKEN")
-    if not token:
+def _authorized(conn: Request | WebSocket) -> bool:
+    """Set MDS_TOKEN to require a bearer token on /score and /stream.
+
+    Browsers cannot set headers on a websocket, so /stream also accepts ?token=.
+    """
+    expected = os.environ.get("MDS_TOKEN")
+    if not expected:
         return True
-    return r.headers.get("authorization") == f"Bearer {token}"
-
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-
-def _build_pipeline():
-    fe = AutoFeatureExtractor.from_pretrained(ENCODER_CKPT)
-    encoder = FrozenEncoder(ENCODER_CKPT)
-
-    probe_path = ROOT / "models" / "probe.joblib"
-    if probe_path.exists():
-        probe = jload(str(probe_path))
-        print(f"[api] loaded probe from {probe_path}")
-    else:
-        sample_dir = ROOT / "data" / "eval" / "sample"
-        real = sorted(str(p) for p in (sample_dir / "real").glob("*.wav"))
-        fake = sorted(str(p) for p in (sample_dir / "fake").glob("*.wav"))
-        assert real and fake, (
-            "No data/eval/sample corpus found and no trained probe present. "
-            "Run `python -m src.run_demo --out data/eval/sample` first."
-        )
-        waves, labels = build_minicorpus(real, fake, augs_per_clip=6)
-        embs = embed_all(encoder, fe, waves)
-        probe = LogisticRegression(max_iter=1000, C=1.0).fit(embs, labels)
-        print(f"[api] trained probe on {len(waves)} embedded clips ({len(real)} real, {len(fake)} fake)")
-    return fe, encoder, probe
+    given = conn.headers.get("authorization", "").removeprefix("Bearer ")
+    if not given and isinstance(conn, WebSocket):
+        given = conn.query_params.get("token", "")
+    return secrets.compare_digest(given.encode(), expected.encode())
 
 
-fe, encoder, probe = _build_pipeline()
+def _error(message: str, status: int) -> JSONResponse:
+    return JSONResponse({"error": message}, status_code=status)
 
 
-def _score_wave(wave: np.ndarray) -> float:
-    emb = embed_all(encoder, fe, [wave])[0]
-    return float(probe.predict_proba([emb])[0][1])  # p(class 1 = deepfake)
-
-
-@app.get("/health")
-def health():
-    return {"status": "ok", "device": str(device), "model": MONITOR["model"], "probe": MONITOR["probe"]}
-
-
-@app.get("/")
-def index():
-    return FileResponse(str(ROOT / "api" / "static" / "index.html"))
-
-
-@app.get("/files")
-def list_files():
-    """Corpus audio for quick demo picks from the UI."""
-    out = {"real": [], "fake": []}
-    for d in ["data/eval/sample/real", "data/corpus/real_cv", "data/corpus/real_fleurs2"]:
-        p = ROOT / d
-        if p.exists():
-            out["real"].extend(
-                f"/audio/{d}/" + f.name for f in sorted(p.glob("*.wav"))[:40]
-            )
-    for d in ["data/eval/sample/fake", "data/corpus/fake_mms", "data/corpus/fake_hin2"]:
-        p = ROOT / d
-        if p.exists():
-            out["fake"].extend(
-                f"/audio/{d}/" + f.name for f in sorted(p.glob("*.wav"))[:40]
-            )
-    return out
-
-
-@app.get("/audio/{path:path}")
-def audio_file(path: str):
-    full = (ROOT / path).resolve()
-    if full.is_relative_to(ROOT) and full.exists():
-        return FileResponse(str(full), media_type="audio/wav")
-    return JSONResponse({"error": "not found"}, status_code=404)
-
-
-@app.post("/score")
-async def score(request: Request, file: UploadFile = File(...)):
-    if not _authorized(request):
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
-    raw = await file.read()
-    if len(raw) == 0 or len(raw) > 50 * 1024 * 1024:
-        return JSONResponse({"error": "empty or >50MB file"}, status_code=400)
-
-    wave, _ = bytes_to_audio(raw)
-    if len(wave) < TARGET_SR:
-        return JSONResponse({"error": "audio shorter than 1s"}, status_code=400)
-
-    chunks = split_chunks(wave)
-    scored: list[ScoredChunk] = []
-    for i, ch in enumerate(chunks):
-        # skip silent/padded tails so the model sees speech-only chunks (matches training)
-        if float(np.sqrt((ch**2).mean())) < 1e-3:
-            continue
-        s = _score_wave(ch)
-        scored.append(
-            ScoredChunk(
-                index=i,
-                start_sec=round(i * 3.0, 2),
-                end_sec=round((i + 1) * 3.0, 2),
-                spoof_score=round(s, 4),
-                verdict="BLOCK" if s >= 0.7 else ("FLAG" if s >= 0.5 else "PASS"),
-            )
-        )
-
-    verdict = CallVerdict(chunks=scored).finalize()
+def _sample_files() -> dict[str, dict[str, Path]]:
     return {
-        "file": file.filename,
-        "duration_sec": round(len(wave) / TARGET_SR, 2),
-        "n_chunks": len(scored),
-        "mean_score": verdict.mean_score,
-        "max_score": verdict.max_score,
-        "verdict": verdict.verdict,
-        "chunks": [c.__dict__ for c in scored],
+        label: {
+            p.relative_to(ROOT).as_posix(): p
+            for d in dirs for p in sorted((ROOT / d).glob("*.wav"))[:40]
+        }
+        for label, dirs in SAMPLE_DIRS.items()
     }
 
 
-@app.websocket("/stream")
-async def stream_score(ws: WebSocket):
-    """Real-time scoring: client sends raw PCM16 (16kHz mono) chunks over the
-    websocket; server scores every 3s window (sliding) and replies with the
-    running verdict. An empty/binary final message closes the stream."""
-    await ws.accept()
-    buf = np.zeros(0, dtype=np.float32)
-    window = TARGET_SR * 3
-    try:
-        while True:
-            msg = await ws.receive()
-            if msg["type"] == "websocket.disconnect":
-                break
-            data = msg.get("bytes") or msg.get("text", "").encode("latin1")
-            if not data:
-                await ws.send_json({"error": "empty frame"})
-                continue
-            # decode int16 PCM or treat bytes as raw 16-bit samples
-            if msg.get("text") is not None:
-                arr = np.frombuffer(data, dtype=np.uint8).astype(np.float32) / 128.0 - 1.0
-            else:
-                arr = np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
-            buf = np.concatenate([buf, arr])
-            if len(buf) < window:
-                await ws.send_json({"verdict": "BUFFERING", "buffered_sec": round(len(buf) / TARGET_SR, 1)})
-                continue
-            window_audio = buf[-window:]
-            # bounded memory: keep only the current window (plus 1s slack) so an
-            # always-on stream cannot grow RAM without bound.
-            buf = buf[-(window + TARGET_SR):]
-            score = _score_wave(window_audio)
-            verdict = "BLOCK" if score >= 0.7 else ("FLAG" if score >= 0.5 else "PASS")
-            await ws.send_json({"verdict": verdict, "spoof_score": round(score, 4), "window_sec": 3.0})
-    except WebSocketDisconnect:
-        pass
-    except Exception as e:  # pragma: no cover
+def create_app(load_detector: Callable[[], Detector] = Detector.load) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        app.state.detector = await asyncio.to_thread(load_detector)
+        yield
+
+    app = FastAPI(title="Marathi Deepfake Shield", version="0.3.0", lifespan=lifespan)
+    app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+    @app.get("/")
+    def index():
+        return FileResponse(STATIC / "index.html")
+
+    @app.get("/health")
+    def health():
+        detector = app.state.detector
+        return {
+            "status": "ok",
+            "device": str(detector.encoder.device),
+            "model": "facebook/wav2vec2-xls-r-300m",
+            "probe": "logistic-regression",
+            "layer": detector.probe.layer,
+            "thresholds": {"flag": detector.probe.flag, "block": detector.probe.block},
+        }
+
+    @app.get("/files")
+    def list_files():
+        """Clips the dashboard offers for one-click scoring."""
+        return {label: [f"/audio/{p}" for p in files] for label, files in _sample_files().items()}
+
+    @app.get("/audio/{path:path}")
+    def audio_file(path: str):
+        # Only clips that /files lists. The path is never joined to the filesystem.
+        for files in _sample_files().values():
+            if path in files:
+                return FileResponse(files[path], media_type="audio/wav")
+        return _error("not found", 404)
+
+    # A plain `def`: FastAPI runs it in a worker thread, so inference does not
+    # block /health or open streams.
+    @app.post("/score")
+    def score(request: Request, file: UploadFile = File(...)):
+        if not _authorized(request):
+            return _error("unauthorized", 401)
+        raw = file.file.read(MAX_UPLOAD_BYTES + 1)
+        if not raw or len(raw) > MAX_UPLOAD_BYTES:
+            return _error("empty or >50MB file", 400)
         try:
-            await ws.send_json({"error": str(e)})
-        except Exception:
+            info = sf.info(io.BytesIO(raw))
+            if info.frames / info.samplerate > MAX_AUDIO_SEC:
+                return _error(f"audio longer than {MAX_AUDIO_SEC // 60} minutes", 400)
+            wave = load_audio(raw)
+        except (sf.LibsndfileError, ValueError):
+            return _error("could not read this as audio (supported: wav, mp3, flac, ogg)", 400)
+        if len(wave) < TARGET_SR:
+            return _error("audio shorter than 1s", 400)
+
+        result = app.state.detector.score_audio(wave)
+        if not result.chunks:
+            return _error("the audio is silent, nothing to score", 400)
+        return {
+            "file": file.filename,
+            "duration_sec": round(len(wave) / TARGET_SR, 2),
+            "n_chunks": len(result.chunks),
+            "mean_score": result.mean_score,
+            "max_score": result.max_score,
+            "verdict": result.verdict,
+            "chunks": [c.__dict__ for c in result.chunks],
+        }
+
+    @app.websocket("/stream")
+    async def stream(ws: WebSocket):
+        """Score live audio. Binary frames of mono PCM16; `?sample_rate=` defaults to 16000.
+
+        Replies BUFFERING until 3 s have arrived, then scores the latest 3 s about
+        once a second. If inference is slower than that, windows are skipped rather
+        than queued, so the verdict never falls behind the audio.
+        """
+        if not _authorized(ws):
+            await ws.close(code=1008)
+            return
+        try:
+            rate = int(ws.query_params.get("sample_rate", TARGET_SR))
+        except ValueError:
+            rate = 0
+        if not 8000 <= rate <= 96000:
+            await ws.close(code=1008)
+            return
+        await ws.accept()
+
+        detector: Detector = app.state.detector
+        window, hop = int(rate * CHUNK_SEC), int(rate * STREAM_HOP_SEC)
+        buf = np.zeros(0, dtype=np.float32)
+        unscored = hop
+        scoring: asyncio.Task | None = None
+
+        async def score_window(audio: np.ndarray) -> None:
+            if float(np.sqrt(np.mean(audio**2))) < SILENCE_RMS:
+                await ws.send_json({"verdict": "SILENCE", "window_sec": CHUNK_SEC})
+                return
+            s = float((await asyncio.to_thread(detector.score_chunks, [resample(audio, rate)]))[0])
+            await ws.send_json({
+                "verdict": detector.probe.verdict(s), "spoof_score": round(s, 4), "window_sec": CHUNK_SEC})
+
+        try:
+            while True:
+                msg = await ws.receive()
+                if msg["type"] == "websocket.disconnect":
+                    break
+                data = msg.get("bytes")
+                if not data or len(data) % 2:
+                    await ws.send_json({"error": "expected a non-empty binary frame of 16-bit PCM"})
+                    continue
+                frame = np.frombuffer(data, dtype="<i2").astype(np.float32) / 32768.0
+                buf = np.concatenate([buf, frame])[-window:]
+                unscored += len(frame)
+                if len(buf) < window:
+                    await ws.send_json({"verdict": "BUFFERING", "buffered_sec": round(len(buf) / rate, 1)})
+                elif unscored >= hop and (scoring is None or scoring.done()):
+                    unscored = 0
+                    scoring = asyncio.create_task(score_window(buf))
+        except WebSocketDisconnect:
             pass
+        finally:
+            if scoring is not None:
+                scoring.cancel()
+                await asyncio.gather(scoring, return_exceptions=True)
+
+    return app
+
+
+app = create_app()

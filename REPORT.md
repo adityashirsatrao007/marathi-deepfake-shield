@@ -1,64 +1,111 @@
-# Marathi Deepfake Shield — Evaluation Report
+# Evaluation report
 
-Date: 2026-08-20 · Device: NVIDIA GTX 1650 Ti (4GB, CUDA 13.2) · PyTorch 2.13.0+cu130
+Every number here comes from `results/metrics.json`, written by `scripts/train_and_evaluate.py`.
+Date: 2027-01-02. CPU only.
 
-## System
-- Encoder: `facebook/wav2vec2-xls-r-300m` (frozen, ~300M params, multilingual 128 langs incl. Marathi)
-- Probe: `sklearn.linear_model.LogisticRegression` (class_weight="balanced") over mean-pooled 3s-chunk embeddings
-- Inference: 3s sliding windows → per-window `p(deepfake)` → VERDICT (PASS/FLAG/BLOCK)
-- Thresholds: **BLOCK ≥ 0.7, FLAG ≥ 0.5** (calibrated — see EER below)
-- Persisted artifacts: `models/probe.joblib` (1013 training chunks)
+## Question
 
-## Corpus
-| Split | Source | Clips | Role |
+The first version of this project reported AUC 0.999. Its fakes all came from one family of
+voices (MMS-TTS) and its real speech all came from one corpus (FLEURS). So the score could mean
+"detects synthetic speech" or only "tells FLEURS recordings from MMS-TTS output". This report
+separates the two.
+
+## Data
+
+1,501 clips. Real speech has four sources, fakes have four engines.
+
+| Real source | Recording | Train clips | Test clips | Kept apart by |
+|---|---|---|---|---|
+| FLEURS `mr_in` | read speech, mixed microphones | 150 (dev split) | 300 (test split) | sentence |
+| Kathbath | crowd-sourced phone recordings | 80 | 80 | speaker |
+| IndicTTS | studio | 60 Marathi female, 120 from ten speakers of five other languages | 60 Marathi male | speaker |
+| Common Voice 11 | volunteers' own devices | none | 100 | whole source |
+
+| Fake engine | Type | Train clips | Test clips | New in the test clips |
+|---|---|---|---|---|
+| MMS-TTS (Marathi, Hindi) | VITS | 120 | 100 | sentences |
+| SYSPIN (female, male) | VITS | 60 | 50 | sentences |
+| Kokoro, Marathi fine-tune | StyleTTS 2 | 60 | 50 | sentences and voices |
+| FreeVC, from IndicSynth | voice conversion | 60 | 51 | source speakers |
+
+Each train clip is also used once more, either as a phone call (8 kHz, 8-bit mu-law) or with pink
+noise at 10 to 25 dB. Test clips are scored clean, and a subset as a phone call and with noise at 15 dB.
+
+## Method
+
+- Frozen `facebook/wav2vec2-xls-r-300m`, mean-pooled over 3 s windows, then logistic regression.
+  Every source counts equally in training.
+- **Layer and regularisation** (layer 18 of 24, C = 0.001) have the lowest mean EER over 12 folds. Each
+  fold is scored by a probe that saw neither that real source nor that fake engine.
+- **Thresholds** (FLAG 0.63, BLOCK 0.92) come from 5-fold cross-validation on the train split,
+  grouped by speaker where the corpus names one.
+- A clip counts as flagged when the API would answer FLAG or BLOCK: mean score at least FLAG, or
+  any window at least BLOCK.
+
+## Results on the test split, clean audio
+
+Brackets are 95% Wilson intervals.
+
+| Real speech wrongly flagged | Original model | Current model | Same recipe without this source |
 |---|---|---|---|
-| real_cv | FLEURS `mr_in` train.tar.gz | 30 | train |
-| real_fleurs2/dev | FLEURS `mr_in` dev.tar.gz | 150 (sampled) | train |
-| real_fleurs2/test | FLEURS `mr_in` test.tar.gz | 120–300 | **hold-out** |
-| fake_mms + fake_mms2 | MMS-TTS `facebook/mms-tts-mar` | 60 | train |
-| fake_hin | MMS-TTS `facebook/mms-tts-hin` (cross-ling) | 30 | train |
-| fake_hin2 | MMS-TTS `facebook/mms-tts-hin` | 30 | **hold-out**: new clips and sentences, same engine as `fake_hin` |
-| sample | original Marathai.mp3 + fakes | 7 | debug only |
+| FLEURS | 1/300 (0%) | 14/300 (5%) [3-8] | 16/300 (5%) |
+| Kathbath | 31/80 (39%) | 1/80 (1%) [0-7] | 2/80 (2%) |
+| IndicTTS studio | 60/60 (100%) | 10/60 (17%) [9-28] | 60/60 (100%) |
+| Common Voice | 60/100 (60%) | 3/100 (3%) [1-8] | never trained on |
 
-## Results on held-out clips (none of these clips were used in training)
+| Fakes caught | Original model | Current model | Same recipe without this engine |
+|---|---|---|---|
+| MMS-TTS | 100/100 | 100/100 [96-100] | 20/100 (20%), AUC 0.950 |
+| SYSPIN | 50/50 | 50/50 [93-100] | 18/50 (36%), AUC 0.966 |
+| Kokoro | 0/50 | 50/50 [93-100] | 49/50 (98%), AUC 0.991 |
+| FreeVC | 51/51 | 51/51 [93-100] | 22/51 (43%), AUC 0.958 |
 
-### 1. Held-out real clips — FLEURS test split (300 clips, 1418 chunks, never in train)
-- Chunk-level FRR @ 0.50 = **0.99%**  (mean p = 0.123, max p = 0.792)
-- **File-level: 14/300 (4.7%) real clips flagged** at any chunk ≥ 0.5
+AUC compares an engine's clips with all 540 real test clips. For the current model it is 0.998 or
+higher for every engine. For the original model it is 0.956, 0.930, 0.288 and 0.876, in table order.
 
-### 2. Held-out fake clips (Hindi MMS-TTS) — 30 clips, 57 chunks
-- The clips are new, but the engine is not: `fake_hin` in the training set comes from the same `facebook/mms-tts-hin` model. All fakes are MMS-TTS, so this does not show how well the detector handles other voice engines.
-- Detection @ 0.50 = **100%** (mean p = 0.841, miss = 0.0%)
+The original model is a rebuild of the first version's recipe: last layer, FLEURS against MMS-TTS,
+clean audio, thresholds 0.5 and 0.7. Its weights were never published, so the exact clips differ.
 
-### 3. Combined held-out set (test real + hin2 fakes) — chunk level
-- **ACC = 0.984, AUC = 0.999**
+## Results with degraded audio, current model
 
-### 4. EER calibration
-- In this list, FAR is real speech wrongly flagged and FRR is fakes missed. Section 1 uses FRR for real speech wrongly flagged.
-- **EER threshold ≈ 0.55** (FAR 0.5% / FRR 0.0%)
-  - t=0.50 → FAR 1.0%  FRR 0.0%
-  - t=0.60 → FAR 0.2%  FRR 3.5%
-  - t=0.70 → FAR 0.0%  FRR 7.0%   ← chosen BLOCK threshold
-  - t=0.80 → FAR 0.0%  FRR 24.6%  ← old threshold too strict
+| | Clean | Phone call | Noise, 15 dB |
+|---|---|---|---|
+| FLEURS flagged | 14/300 (5%) | 3/100 (3%) | 16/100 (16%) |
+| Kathbath flagged | 1/80 (1%) | 1/40 (2%) | 5/40 (12%) |
+| IndicTTS studio flagged | 10/60 (17%) | 6/30 (20%) | 4/30 (13%) |
+| Common Voice flagged | 3/100 (3%) | 1/50 (2%) | 17/50 (34%) |
+| All fakes caught | 251/251 | 148/150 | 145/150 |
 
-## Important findings
-1. **Marathai.mp3 ("real" sample) scores p ≈ 0.75–0.86 like a fake** — the single-file
-   `Speech-data/Marathi-Speech-Dataset` sample appears synthetic itself. It was excluded
-   from training; all "real" results above use FLEURS human speech.
-2. Full-clip probe does **not** transfer to 3s chunk scoring — probe must be trained on the
-   identical chunk pipeline used at inference.
-3. Cross-lingual TTS (Hindi voice reading Marathi) is still detected (fakes → BLOCK).
+## What this shows
 
-## Deliverables verified
-- POST /score — file scoring with per-chunk verdicts (FastAPI)
-- WS /stream — real-time sliding-window scoring (demo client in `demo/stream_client.py`)
-- Thresholds calibrated against FAR/FRR on held-out data
-- Docker deployment scaffold present (deploy/)
+1. **The original model had learned the recording, not the voice.** It flagged all 60 studio
+   recordings of a real person and passed all 50 Kokoro fakes, while scoring almost perfectly on
+   the corpus it was developed on.
+2. **Variety in the real speech mattered as much as variety in the fakes.** With one studio speaker
+   in training (an intermediate run, not in the metrics file), real studio speech was still mostly
+   flagged. Ten more speakers, in other languages,
+   brought that down to 17%.
+3. **An unseen engine is ranked well but often not caught.** AUC stays at 0.95 or above, yet at the
+   shipped threshold the catch rate falls to between 20% and 98%. Scores for a new engine shift
+   towards real, so the threshold has to be set again when an engine is added.
+4. **Telephone audio is fine, noise is not.** Noise mostly causes false alarms.
 
-## Recorded API spot-checks (current probe)
-| File | Verdict | mean/max |
-|---|---|---|
-| real_fleurs_003 | PASS | 0.13 / 0.17 |
-| real_1 (Marathai) | BLOCK | 0.75 / 0.86 |
-| fake_mms_003 | BLOCK | 0.86 / 0.89 |
-| fake_h2_003 | FLAG | 0.61 / 0.63 |
+## Limits
+
+- The test split was looked at during development. Kathbath and more studio speakers were added
+  after seeing studio speech fail, and the threshold rule was revised after seeing false alarms.
+  The thresholds themselves are computed from train clips only, but these numbers may be somewhat
+  optimistic. A fresh source would be the fairest next check.
+- For MMS-TTS and SYSPIN, test clips use the same voices as training with new sentences.
+- Kokoro and the studio test speech are related: the Kokoro voices used for testing were trained on
+  IndicTTS recordings.
+- No commercial engine (such as ElevenLabs), replayed audio or deliberate evasion was tested.
+- FLEURS does not name speakers, so a speaker could appear in both its dev and test splits.
+- A rebuilt corpus will differ slightly: downloads are pinned, but SYSPIN and Kokoro generation is not seeded.
+- Samples are small. Read the intervals, not only the percentages.
+
+## Earlier results
+
+The report dated 2026-08-20 gave window-level accuracy 0.984 and AUC 0.999 on FLEURS and Hindi MMS-TTS,
+with 14 of 300 real clips flagged at any window of 0.5 or more. Those figures used a probe that was
+not published, so they have not been reproduced here. They describe one real source and one engine.

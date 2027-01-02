@@ -6,14 +6,16 @@ services:
     ports:
       - "8000:8000"
     environment:
-      - DEVICE=${DEVICE:-cpu}      # set DEVICE=gpu on CUDA runners
-      - MDS_TOKEN=${MDS_TOKEN:-}   # optional bearer token for /score
+      - MDS_TOKEN=${MDS_TOKEN:-}   # optional bearer token for /score and /stream
     volumes:
-      - ../models:/app/models       # trained probe (not baked into the image)
-      - ../data/corpus:/app/data/corpus:ro   # real/fake audio for /files + /audio
+      - hf-cache:/home/app/.cache/huggingface   # keeps the 1.2 GB encoder between restarts
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8000/health')"]
       interval: 30s
       timeout: 10s
       retries: 3
+      start_period: 10m   # the first start downloads the encoder
+
+volumes:
+  hf-cache:

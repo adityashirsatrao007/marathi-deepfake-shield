@@ -12,7 +12,8 @@ data/eval/sample/real/*
 !data/eval/sample/real/*.wav
 data/eval/sample/fake/*
 !data/eval/sample/fake/*.wav
-models/**
+models/*
+!models/probe.npz
 *.pt
 *.pth
 *.safetensors
@@ -24,3 +25,4 @@ models/**
 .clinerules
 .cursorrules
 .windsurfrules
+!data/eval/sample/README.md

@@ -1,0 +1,9 @@
+# Only for rebuilding the corpus, the probe and the evaluation
+-r requirements.txt
+aiohttp>=3.9
+fsspec>=2024.2
+kokoro>=0.9
+matplotlib>=3.8
+onnxruntime>=1.18
+pyarrow>=16
+scikit-learn>=1.4,<1.14
