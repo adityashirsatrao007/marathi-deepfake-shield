@@ -1,40 +1,36 @@
-"""Utility: audio loading, resampling, VAD-lite, chunking for the scoring pipeline.
-
-Buffers streaming audio from a mic / VoIP / file and emits fixed-size chunks.
-Used by both the baseline demo and the FastAPI scoring service.
-"""
+"""Audio loading, resampling and windowing, shared by training, evaluation and the API."""
 from __future__ import annotations
 
 import io
 from dataclasses import dataclass, field
-from typing import Optional, Tuple
+from math import gcd
+from pathlib import Path
 
 import numpy as np
 import soundfile as sf
-import torch
+from scipy.signal import resample_poly
 
 TARGET_SR = 16_000  # wav2vec2/xlsr native sampling rate
 CHUNK_SEC = 3.0
 CHUNK_SAMPLES = int(TARGET_SR * CHUNK_SEC)
+SILENCE_RMS = 1e-3  # windows quieter than this carry no speech to judge
 
 
-def load_audio(path: str, sr: int = TARGET_SR) -> Tuple[np.ndarray, int]:
-    """Load a file and resample to `sr`. Returns (mono float32 [-1,1], sr)."""
-    data, orig_sr = sf.read(path, dtype="float32", always_2d=True)
-    data = data[:, 0]  # mono
-    if orig_sr != sr:
-        data = _resample(data, orig_sr, sr)
-    return data.astype(np.float32), sr
-
-
-def _resample(data: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
+def resample(wave: np.ndarray, orig_sr: int, target_sr: int = TARGET_SR) -> np.ndarray:
+    """Polyphase resampling. The low-pass filter matters: without it, everything above
+    8 kHz in a 44.1 or 48 kHz recording folds back into the speech band."""
     if orig_sr == target_sr:
-        return data
-    t = torch.from_numpy(data).unsqueeze(0)
-    t = torch.nn.functional.interpolate(
-        t[None, :], scale_factor=target_sr / orig_sr, mode="linear", align_corners=False
-    )
-    return t.squeeze().numpy().astype(np.float32)
+        return wave
+    g = gcd(orig_sr, target_sr)
+    return resample_poly(wave, target_sr // g, orig_sr // g).astype(np.float32)
+
+
+def load_audio(source: str | Path | bytes) -> np.ndarray:
+    """Decode a file path or the raw bytes of an audio file to 16 kHz mono float32."""
+    if isinstance(source, bytes):
+        source = io.BytesIO(source)
+    data, sr = sf.read(source, dtype="float32", always_2d=True)
+    return resample(data.mean(axis=1), sr)
 
 
 def split_chunks(
@@ -56,6 +52,15 @@ def split_chunks(
     return chunks
 
 
+def speech_chunks(audio: np.ndarray) -> list[tuple[int, np.ndarray, float]]:
+    """(window index, padded window, seconds of audio in it), skipping silent windows."""
+    return [
+        (i, c, min(len(audio) - i * CHUNK_SAMPLES, CHUNK_SAMPLES) / TARGET_SR)
+        for i, c in enumerate(split_chunks(audio))
+        if float(np.sqrt((c**2).mean())) >= SILENCE_RMS
+    ]
+
+
 @dataclass
 class ScoredChunk:
     index: int
@@ -72,7 +77,7 @@ class CallVerdict:
     max_score: float = 0.0
     verdict: str = "PASS"
 
-    def finalize(self, flag_thresh: float = 0.5, block_thresh: float = 0.7) -> "CallVerdict":
+    def finalize(self, flag_thresh: float = 0.5, block_thresh: float = 0.7) -> CallVerdict:
         if self.chunks:
             self.mean_score = float(np.mean([c.spoof_score for c in self.chunks]))
             self.max_score = float(np.max([c.spoof_score for c in self.chunks]))
@@ -85,11 +90,3 @@ class CallVerdict:
         else:
             self.verdict = "PASS"
         return self
-
-
-def bytes_to_audio(buf: bytes, sr: int = TARGET_SR) -> Tuple[np.ndarray, int]:
-    with io.BytesIO(buf) as f:
-        data, orig_sr = sf.read(f, dtype="float32")
-    if orig_sr != sr:
-        data = _resample(data, orig_sr, sr)
-    return np.asarray(data, dtype=np.float32), sr
